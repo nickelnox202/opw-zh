@@ -14,32 +14,6 @@ Loaded range: 2025-03-01 → 2026-08-31, 549 days, 3,549,745 rows. Override with
 
 `data/` is local only.
 
-## Auth
-
-The server reads a Bearer secret. Do not commit it. Do not put it in this repo.
-
-1. **macOS Keychain (preferred on this Studio)**  
-   Service name: `opw-mcp-token`. If that item exists, start the server with no token in the shell:
-   ```bash
-   .venv/bin/python mcp/server.py
-   ```
-   First run may show a Keychain prompt: Allow `/usr/bin/python3` or the venv Python to access `opw-mcp-token`.
-
-2. **Environment override** (wins over Keychain):
-   ```bash
-   export OPW_MCP_TOKEN='replace-with-a-long-random-secret'
-   ```
-
-Optional:
-
-```bash
-export OPW_MCP_PORT=8765
-export OPW_MCP_KEYCHAIN_SERVICE=opw-mcp-token
-export OPW_DUCKDB=/Users/nickelserver/Desktop/01_project/opw-zh/data/opw.duckdb
-```
-
-A `.env` file is gitignored if you use one.
-
 ## Start
 
 From the repo root, with the project virtualenv:
@@ -49,12 +23,6 @@ From the repo root, with the project virtualenv:
 ```
 
 Binds **127.0.0.1:8765** only (not public). MCP endpoint: `http://127.0.0.1:8765/mcp`
-
-Every request needs:
-
-`Authorization: Bearer $OPW_MCP_TOKEN`
-
-Missing or wrong token → 401.
 
 ## Tools
 
