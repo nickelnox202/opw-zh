@@ -1,5 +1,7 @@
 # Online Price Watch MCP
 
+格物知之
+
 Local MCP server for Consumer Council Online Price Watch data in DuckDB.
 
 ## DuckDB
