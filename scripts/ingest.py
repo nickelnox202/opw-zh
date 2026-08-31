@@ -1,12 +1,19 @@
 #!/usr/bin/env python3
-"""Download official OPW daily CSVs and upsert them into data/opw.duckdb."""
+"""Download official OPW daily CSVs and upsert them into data/opw.duckdb.
+
+Zip packs and the live CSV are held in memory. Each CSV is written to a
+temp file only long enough for DuckDB to read it, then deleted. Durable
+files under data/raw/ are not kept.
+"""
 
 from __future__ import annotations
 
 import io
 import json
+import os
 import re
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -102,14 +109,17 @@ def extract_csv_date(name: str) -> date | None:
     return datetime.strptime(match.group(1), "%Y%m%d").date()
 
 
-def write_raw_csv(dt: date, content: bytes) -> Path:
-    RAW_DIR.mkdir(parents=True, exist_ok=True)
-    path = RAW_DIR / f"{dt.isoformat()}.csv"
-    path.write_bytes(content)
-    return path
+def upsert_csv_bytes(con: duckdb.DuckDBPyConnection, dt: date, content: bytes) -> None:
+    fd, path = tempfile.mkstemp(prefix=f"opw-{dt.isoformat()}-", suffix=".csv")
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(content)
+        con.execute(INSERT_SQL, [dt.isoformat(), path])
+    finally:
+        Path(path).unlink(missing_ok=True)
 
 
-def download_zip_pack(timestamp: str) -> list[date]:
+def ingest_zip_pack(con: duckdb.DuckDBPyConnection, timestamp: str) -> tuple[list[date], int]:
     url = f"{GET_URL}?url={encoded_live_url()}&time={urllib.parse.quote(timestamp)}"
     blob = http_get(url)
     saved: list[date] = []
@@ -120,13 +130,15 @@ def download_zip_pack(timestamp: str) -> list[date]:
             dt = extract_csv_date(info.filename)
             if dt is None:
                 continue
-            write_raw_csv(dt, zf.read(info))
+            upsert_csv_bytes(con, dt, zf.read(info))
             saved.append(dt)
-    return saved
+    return saved, len(blob)
 
 
-def download_today(today: date) -> Path:
-    return write_raw_csv(today, http_get(LIVE_CSV))
+def ingest_today(con: duckdb.DuckDBPyConnection, today: date) -> int:
+    blob = http_get(LIVE_CSV)
+    upsert_csv_bytes(con, today, blob)
+    return len(blob)
 
 
 def calendar_days(start: date, end: date) -> list[date]:
@@ -138,22 +150,34 @@ def calendar_days(start: date, end: date) -> list[date]:
     return days
 
 
-def ingest_csvs(con: duckdb.DuckDBPyConnection) -> int:
-    files = sorted(RAW_DIR.glob("*.csv"))
-    for path in files:
-        dt = datetime.strptime(path.stem, "%Y-%m-%d").date()
-        con.execute(INSERT_SQL, [dt.isoformat(), str(path)])
-    return len(files)
+def clear_raw_dir() -> int:
+    if not RAW_DIR.exists():
+        return 0
+    removed = 0
+    for path in RAW_DIR.glob("*.csv"):
+        path.unlink()
+        removed += 1
+    return removed
 
 
-def print_stats(con: duckdb.DuckDBPyConnection, today: date) -> None:
+def print_stats(
+    con: duckdb.DuckDBPyConnection,
+    today: date,
+    downloaded_bytes: int,
+    raw_remaining: int,
+) -> None:
     days, min_dt, max_dt, row_count = con.execute(
         "SELECT count(DISTINCT dt), min(dt), max(dt), count(*) FROM prices"
     ).fetchone()
-    raw_files = sorted(RAW_DIR.glob("*.csv"))
-    file_bytes = sum(p.stat().st_size for p in raw_files)
-    present = {datetime.strptime(p.stem, "%Y-%m-%d").date() for p in raw_files}
-    gaps = [d.isoformat() for d in calendar_days(HISTORY_START, today) if d not in present]
+    present = {
+        row[0]
+        for row in con.execute("SELECT DISTINCT dt FROM prices").fetchall()
+    }
+    gaps = [
+        d.isoformat()
+        for d in calendar_days(HISTORY_START, today)
+        if d not in present
+    ]
     codes = [
         row[0]
         for row in con.execute(
@@ -164,7 +188,8 @@ def print_stats(con: duckdb.DuckDBPyConnection, today: date) -> None:
     print(f"min(dt): {min_dt}")
     print(f"max(dt): {max_dt}")
     print(f"row count: {row_count}")
-    print(f"file bytes: {file_bytes}")
+    print(f"downloaded bytes: {downloaded_bytes}")
+    print(f"raw csvs remaining: {raw_remaining}")
     print(f"gap list ({len(gaps)}): {', '.join(gaps) if gaps else '(none)'}")
     print(f"supermarket_code count: {len(codes)}")
     print(f"supermarket_code values: {', '.join(codes)}")
@@ -173,36 +198,44 @@ def print_stats(con: duckdb.DuckDBPyConnection, today: date) -> None:
 def main() -> int:
     today = date.today()
     yesterday = today - timedelta(days=1)
-    RAW_DIR.mkdir(parents=True, exist_ok=True)
-
-    print(f"Listing archive {HISTORY_START.isoformat()} .. {yesterday.isoformat()}")
-    meta = list_archive(HISTORY_START, yesterday)
-    packs = meta.get("data-files") or []
-    print(f"zip packs: {len(packs)}")
-
-    failed_packs: list[str] = []
-    for pack in packs:
-        ts = pack.get("timestamp")
-        if not ts:
-            continue
-        try:
-            saved = download_zip_pack(ts)
-            print(f"  pack {ts}: {len(saved)} csv(s)")
-        except Exception as exc:  # noqa: BLE001 - skip pack, record gap later
-            failed_packs.append(ts)
-            print(f"  pack {ts}: FAILED ({exc}); skipping")
-
-    print(f"Downloading live CSV for {today.isoformat()}")
-    download_today(today)
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
 
     con = duckdb.connect(str(DB_PATH))
+    downloaded_bytes = 0
+    ingested: list[date] = []
+    failed_packs: list[str] = []
     try:
         con.execute(CREATE_SQL)
-        n_files = ingest_csvs(con)
-        print(f"upserted files: {n_files}")
+
+        print(f"Listing archive {HISTORY_START.isoformat()} .. {yesterday.isoformat()}")
+        meta = list_archive(HISTORY_START, yesterday)
+        packs = meta.get("data-files") or []
+        print(f"zip packs: {len(packs)}")
+
+        for pack in packs:
+            ts = pack.get("timestamp")
+            if not ts:
+                continue
+            try:
+                saved, nbytes = ingest_zip_pack(con, ts)
+                downloaded_bytes += nbytes
+                ingested.extend(saved)
+                print(f"  pack {ts}: {len(saved)} csv(s)")
+            except Exception as exc:  # noqa: BLE001 - skip pack, record gap later
+                failed_packs.append(ts)
+                print(f"  pack {ts}: FAILED ({exc}); skipping")
+
+        print(f"Downloading live CSV for {today.isoformat()}")
+        downloaded_bytes += ingest_today(con, today)
+        ingested.append(today)
+
+        raw_removed = clear_raw_dir()
+        print(f"upserted files: {len(ingested)}")
+        print(f"raw csvs deleted: {raw_removed}")
         if failed_packs:
             print(f"failed packs skipped: {', '.join(failed_packs)}")
-        print_stats(con, today)
+        remaining = len(list(RAW_DIR.glob("*.csv"))) if RAW_DIR.exists() else 0
+        print_stats(con, today, downloaded_bytes, remaining)
     finally:
         con.close()
     return 0

@@ -1,0 +1,5 @@
+duckdb==1.5.5
+mcp==2.1.1
+uvicorn==0.52.4
+starlette==1.6.0
+httpx==0.28.1
