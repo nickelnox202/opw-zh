@@ -1,38 +1,52 @@
 # Online Price Watch MCP
 
-格物知之
-
-Local MCP server on Rita’s Mac Studio. Tools read the Consumer Council Online Price Watch table `prices` in DuckDB. Traditional Chinese names come from the zh-Hant daily file.
+Local MCP server for Consumer Council Online Price Watch data in DuckDB.
 
 ## DuckDB
 
-Production file (gitignored, do not push):
+Production DB on Rita's Mac Studio:
 
-`data/opw.duckdb`
+`data/raw/opw.duckdb`
 
-Loaded range: 2025-03-01 → 2026-08-31, 549 days, 3,549,745 rows. Override with `OPW_DUCKDB` if needed. Do not re-ingest history to start the server.
+- Current production coverage: 2025-03-01 to 2026-08-31 (549 days, 3,549,745 rows).
+- The server defaults to the path above.
+- Set `OPW_DUCKDB` to override the database path.
+- `data/` is local-only and gitignored.
 
-`data/` is local only.
+## Security and binding
+
+- Server binds to `127.0.0.1` only.
+- HTTP endpoint: `http://127.0.0.1:8765/mcp`
+- Bearer auth is required on every request.
+- Token is read from `OPW_MCP_TOKEN` (environment variable).
+- Never commit the token.
 
 ## Start
 
-From the repo root, with the project virtualenv:
+From repository root (inside your virtualenv):
 
 ```bash
 .venv/bin/python mcp/server.py
 ```
 
-Binds **127.0.0.1:8765** only (not public). MCP endpoint: `http://127.0.0.1:8765/mcp`
+Optional environment variables:
+
+```bash
+export OPW_DUCKDB="/absolute/path/to/opw.duckdb"
+export OPW_MCP_TOKEN="replace-with-real-token"
+export OPW_MCP_PORT=8765
+```
 
 ## Tools
 
-Against table `prices` only (`dt`, `cat1`, `cat2`, `cat3`, `product_code`, `brand`, `product_name`, `supermarket_code`, `price`, `offers`).
+All tools operate on table `prices` only with columns:
+`dt`, `cat1`, `cat2`, `cat3`, `product_code`, `brand`, `product_name`, `supermarket_code`, `price`, `offers`.
 
-| Tool | What it does |
+| Tool | Behavior |
 | --- | --- |
-| `refresh` | GET today’s Council zh-Hant CSV, write `data/raw/YYYY-MM-DD.csv`, upsert that `dt` into `prices`. All `supermarket_code` values. |
-| `find` | Search `product_name` / `brand` / `cat1`–`cat3` (Traditional Chinese strings are stored and returned as-is). Default `dt` = max(dt). |
-| `compare` | One `product_code` across chains for a `dt` (default max(dt)). |
+| `refresh` | Downloads today's Consumer Council zh-Hant CSV, writes `data/raw/YYYY-MM-DD.csv`, and upserts only that date into `prices` (all `supermarket_code` values). |
+| `find` | Searches `product_name`, `brand`, `cat1`, `cat2`, `cat3` using substring matching. Traditional Chinese content is returned unchanged. Default `dt` is `max(dt)`. |
+| `compare` | Compares one `product_code` across supermarkets for a specific `dt` (default `max(dt)`). |
 
 CSV source: https://online-price-watch.consumer.org.hk/opw/opendata/pricewatch_zh-Hant.csv  
 Dataset: https://data.gov.hk/en-data/dataset/cc-pricewatch-pricewatch
